@@ -8,7 +8,6 @@ import random
 import difflib 
 import re 
 import html  # [수정 1] HTML escape를 위해 추가
-import requests  # [수정 10] 도메인 차단을 위한 리다이렉트 추적
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta, timezone
@@ -42,9 +41,11 @@ CATEGORY_MAP = {
 KEYWORDS = [k for category in CATEGORY_MAP.values() for k in category]
 
 EXCLUDE_KEYWORDS = [
-    "특징주", "테마주", "관련주", "주가", "급등", "급락", "상한가", "하한가",
-    "거래량", "매수", "매도", "목표가", "체결", "증시", "종목", "투자자",
-    "지수", "코스피", "코스닥", "마감",
+    # [수정 15] 급등·급락·지수·체결·마감 제거: "철근 가격 급등", "SCFI 지수", "계약 체결" 등
+    # 구매 핵심 기사까지 걸러지던 문제. 주식 기사는 아래 단어들로 충분히 차단됨
+    "특징주", "테마주", "관련주", "주가", "상한가", "하한가",
+    "거래량", "매수", "매도", "목표가", "증시", "종목", "투자자",
+    "코스피", "코스닥",
     "치킨", "맥주", "식품", "마트", "백화점", "여행", "게임", "화장품",
     "카지노", "바카라", "토토", "슬롯", "홀덤", "포커", "도박", "배팅", "잭팟",
     "룰렛", "블랙잭", "성인", "만남", "출장", "마사지", "대출", "금리인하요구권",
@@ -64,9 +65,10 @@ KOREAN_COMPANIES = [
 OVERSEAS_LOCAL_SOURCES = [
     "인사이드비나", "insidevina",
     "vietstock", "vnexpress",
+    "vietnam.vn",  # 제목 끝 " - Vietnam.vn" 형태로 노출됨
 ]
 
-# [수정 10] 도메인 블랙리스트: Google RSS 리다이렉트를 따라가 실제 도메인 확인 후 차단
+# 도메인 블랙리스트: Google News 피드의 언론사 주소(source.href)로 판별
 # 새로운 해외 현지 매체 도메인이 확인되면 여기에 추가
 BLOCKED_DOMAINS = [
     "vietnam.vn",
@@ -77,40 +79,51 @@ BLOCKED_DOMAINS = [
     "cafef.vn",
 ]
 
-def get_real_domain(google_redirect_url):
-    """Google News 리다이렉트 URL을 따라가 실제 도메인 반환. 실패 시 빈 문자열."""
-    try:
-        res = requests.head(google_redirect_url, allow_redirects=True, timeout=3)
-        from urllib.parse import urlparse
-        return urlparse(res.url).netloc.lower()
-    except Exception:
-        return ""
+# [수정 14] 해외 국가 도메인 언론사 일괄 차단 (한국어판 해외 현지 매체 대응)
+# 국내 언론사는 .co.kr/.kr/.com/.net 등을 쓰므로 영향 없음
+FOREIGN_TLDS = (
+    ".vn", ".cn", ".id", ".th", ".ph", ".my", ".kh", ".mm", ".la",
+    ".jp", ".ru", ".in", ".uz", ".kz", ".mn",
+)
+
+def get_source_domain(entry):
+    """
+    [수정 14] Google News 피드에 기사마다 포함된 언론사 홈페이지 주소(source.href)에서 도메인 추출.
+    Google News 기사 링크는 자바스크립트로만 언론사로 넘어가 일반 HTTP 요청으로는
+    실제 주소를 알 수 없으므로, 피드에 들어 있는 언론사 주소를 사용함. 없으면 빈 문자열.
+    """
+    source = getattr(entry, 'source', None)
+    href = getattr(source, 'href', '') if source else ''
+    if not href:
+        return ''
+    netloc = urllib.parse.urlparse(href).netloc.lower()
+    return netloc.split(':')[0]
 
 def is_blocked_domain(entry):
     """
-    실제 기사 도메인이 BLOCKED_DOMAINS에 포함되는지 확인.
-    1차: entry.link URL 문자열 직접 확인 (리다이렉트 없이 즉시 차단)
-    2차: Google 리다이렉트 추적 후 실제 도메인 확인
-    - 한국 건설사가 제목에 있으면 차단 대상 도메인이더라도 통과
-    - 리다이렉트 실패 시 차단하지 않음 (안전한 방향으로 통과)
+    해외 현지 매체 차단 여부.
+    - 한국 건설사가 제목에 있으면 어느 매체든 통과
+    - 기사 링크에 차단 도메인이 그대로 노출된 경우 차단
+    - 언론사 주소가 차단 목록에 있거나 해외 국가 도메인이면 차단
+    - 언론사 주소를 알 수 없으면 통과 (차단하지 않음)
     """
     # 한국 건설사 포함 시 무조건 통과
     if any(company in entry.title for company in KOREAN_COMPANIES):
         return False
 
-    # 1차: entry.link에 이미 실제 URL이 노출된 경우 즉시 차단
-    raw_link = getattr(entry, 'link', '').lower()
-    if not raw_link:
-        return False  # 링크 없으면 차단하지 않음 (fetch_news에서 이미 스킵되나 이중 방어)
+    # 기사 링크에 실제 URL이 노출된 경우 즉시 차단
+    raw_link = (getattr(entry, 'link', '') or '').lower()
     if any(blocked in raw_link for blocked in BLOCKED_DOMAINS):
         return True
 
-    # 2차: Google 리다이렉트 추적으로 실제 도메인 확인
-    domain = get_real_domain(entry.link)
+    domain = get_source_domain(entry)
     if not domain:
-        return False  # 도메인 확인 실패 시 통과 (차단하지 않음)
+        return False
 
-    return any(blocked in domain for blocked in BLOCKED_DOMAINS)
+    if any(domain == b or domain.endswith('.' + b) for b in BLOCKED_DOMAINS):
+        return True
+
+    return domain.endswith(FOREIGN_TLDS)
 
 def is_overseas_local_news(entry):
     """
@@ -267,13 +280,15 @@ def generate_analysis_data(news_items, is_monday=False):
     today_formatted = kst_now.strftime("%Y년 %m월 %d일") 
     period_text = "지난 주말부터 오늘까지의" if is_monday else "오늘 하루 동안의"
 
-    # [수정 11] 모델 폴백 배열 (2026년 6월 기준 무료 티어)
-    # gemini-2.5-flash은 2026-04-01부로 유료 전용 전환 → 무료 모델로 교체
-    # gemini-3.1-flash-lite : 무료 티어 최신 모델 (Google 공식 문서 확인)
-    # gemini-2.5-flash-lite : 구세대이나 무료 티어 유지 중인 폴백
+    # [수정 16] 모델 폴백 배열 (2026년 11월 Google 공식 모델 목록 기준)
+    # gemini-3.8-flash      : 최신 Flash, 분석 품질 우선
+    # gemini-3.5-flash-lite : 최신 경량 모델, 한도 여유
+    # gemini-3.1-flash-lite : 기존 운영 모델 (10월까지 정상 작동 확인), 최종 안전망
+    # ※ gemini-2.5-flash-lite는 기존 사용자 한정 제공 구형이라 제외
     MODEL_FALLBACK = [
+        'gemini-3.8-flash',
+        'gemini-3.5-flash-lite',
         'gemini-3.1-flash-lite',
-        'gemini-2.5-flash-lite',
     ]
     
     print("🧠 AI 분석 시작 (JSON 모드)...")
@@ -345,9 +360,20 @@ def generate_analysis_data(news_items, is_monday=False):
 
                 # [수정 12] AI 생성 텍스트 전체 URL/이메일 제거 (보안 스캐너 오탐 방지)
                 data['weather_summary'] = sanitize_ai_text(data.get('weather_summary', ''))
-                for card in data.get('selected_cards', []):
+                # [수정 17] 카드 보정: 기사 번호를 숫자로 통일(문자 "3" 등으로 오면 카드가 사라지던 문제),
+                # 번호가 이상한 카드는 제외, 위험도 값이 이상하면 Info로 통일
+                valid_cards = []
+                for card in data.get('selected_cards', []) or []:
+                    try:
+                        card['id'] = int(card.get('id'))
+                    except (TypeError, ValueError):
+                        continue
+                    if card.get('risk_level') not in ('Critical', 'Warning', 'Info'):
+                        card['risk_level'] = 'Info'
                     card['summary'] = sanitize_ai_text(card.get('summary', ''))
                     card['insight'] = sanitize_ai_text(card.get('insight', ''))
+                    valid_cards.append(card)
+                data['selected_cards'] = valid_cards
 
                 print(f"  ✅ {model_name} 분석 완료")
                 return data
@@ -356,15 +382,11 @@ def generate_analysis_data(news_items, is_monday=False):
                 continue
 
         except Exception as e:
+            # [수정 16] 한도 초과뿐 아니라 모델명·권한·JSON 오류 등 모든 오류에서 다음 모델로 전환
+            # (기존엔 429 외 오류 시 즉시 중단되어 그날 보고서가 발송되지 않았음)
             last_error = e
-            err_str = str(e)
-            # 429 쿼터 초과 시 다음 모델로 폴백
-            if '429' in err_str or 'quota' in err_str.lower() or 'rate' in err_str.lower():
-                print(f"  ⚠️ {model_name} 쿼터 초과(429), 다음 모델로 전환...")
-                continue
-            # 그 외 오류는 즉시 중단 (모델 오류가 아닌 네트워크 등 공통 오류)
-            print(f"  ❌ {model_name} 오류: {e}")
-            break
+            print(f"  ⚠️ {model_name} 실패 ({type(e).__name__}: {str(e)[:150]}), 다음 모델로 전환...")
+            continue
 
     print(f"❌ 모든 모델 실패. 마지막 오류: {last_error}")
     return None
