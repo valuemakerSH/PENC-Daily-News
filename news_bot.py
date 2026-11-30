@@ -12,13 +12,17 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-import google.generativeai as genai
+# [수정 18] 지원 종료된 google-generativeai(2025-11-30 종료) → 공식 후속 라이브러리 google-genai
+from google import genai
+from google.genai import types
 
 # --- 환경 변수 ---
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 EMAIL_SENDER = os.environ.get("EMAIL_SENDER")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 EMAIL_RECEIVERS = os.environ.get("EMAIL_RECEIVERS")
+# [수정 19] 테스트 모드: 값이 있으면 EMAIL_RECEIVERS 대신 이 주소로만 [TEST] 발송
+TEST_EMAIL = (os.environ.get("TEST_EMAIL") or "").strip()
 
 # --- 설정: 키워드 및 카테고리 매핑 ---
 CATEGORY_MAP = {
@@ -293,7 +297,7 @@ def generate_analysis_data(news_items, is_monday=False):
     
     print("🧠 AI 분석 시작 (JSON 모드)...")
 
-    genai.configure(api_key=GOOGLE_API_KEY)
+    client = genai.Client(api_key=GOOGLE_API_KEY)
 
     news_text = ""
     for item in news_items:
@@ -332,20 +336,29 @@ def generate_analysis_data(news_items, is_monday=False):
         """
         
     safety_settings = [
-        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+        types.SafetySetting(category=c, threshold="BLOCK_NONE")
+        for c in (
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+        )
     ]
+    # JSON 형식 응답을 모델 단에서 강제 (파싱 실패 감소)
+    gen_config = types.GenerateContentConfig(
+        safety_settings=safety_settings,
+        response_mime_type="application/json",
+    )
 
     last_error = None
     for model_name in MODEL_FALLBACK:
         try:
             print(f"  ▶ 모델 시도: {model_name}")
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(prompt, safety_settings=safety_settings)
+            response = client.models.generate_content(
+                model=model_name, contents=prompt, config=gen_config
+            )
 
-            text = response.text
+            text = response.text or ""
             start_idx = text.find('{')
             end_idx = text.rfind('}')
 
@@ -615,24 +628,31 @@ def build_html_report(ai_data, news_items, is_monday=False):
     return html_head + final_html
 
 def send_email(html_body, is_monday=False):
-    if not html_body: return
-    
+    """발송 성공 시 True, 실패 시 False"""
+    if not html_body: return False
+
     kst_now = get_korea_time()
     today_str = kst_now.strftime("%Y년 %m월 %d일")
-    
+
     msg = MIMEMultipart()
     msg['From'] = EMAIL_SENDER
     msg['To'] = f"구매계약실 여러분 <{EMAIL_SENDER}>"
-    msg['Subject'] = f"[Daily] {today_str} 구매계약실 시장 동향 보고"
+    subject = f"[Daily] {today_str} 구매계약실 시장 동향 보고"
+    msg['Subject'] = f"[TEST] {subject}" if TEST_EMAIL else subject
     msg.attach(MIMEText(html_body, 'html'))
 
     try:
         server = smtplib.SMTP('smtp.gmail.com', 587)
         server.starttls()
         server.login(EMAIL_SENDER, EMAIL_PASSWORD)
-        
-        # [수정 4] 빈 문자열 수신자 필터링: 환경변수 끝 쉼표 등으로 인한 SMTP 오류 방지
-        receivers = [r.strip() for r in EMAIL_RECEIVERS.split(',') if r.strip()]
+
+        if TEST_EMAIL:
+            # [수정 19] 테스트 모드: 지정 주소 1곳으로만 발송 (실제 수신자 명단 사용 안 함)
+            receivers = [TEST_EMAIL]
+            print(f"🧪 테스트 모드: {TEST_EMAIL} 로만 발송합니다.")
+        else:
+            # [수정 4] 빈 문자열 수신자 필터링: 환경변수 끝 쉼표 등으로 인한 SMTP 오류 방지
+            receivers = [r.strip() for r in EMAIL_RECEIVERS.split(',') if r.strip()]
         
         batch_size = 15
         total_sent = 0
@@ -649,9 +669,11 @@ def send_email(html_body, is_monday=False):
             
         server.quit()
         print(f"✅ 총 {total_sent}명에게 발송 완료.")
-        
+        return True
+
     except Exception as e:
         print(f"❌ 발송 실패: {e}")
+        return False
 
 if __name__ == "__main__":
     # [수정 1] 4개 환경변수 사전 검증: 하나라도 누락 시 명확한 오류 메시지 후 종료
@@ -669,8 +691,8 @@ if __name__ == "__main__":
     kst_now = get_korea_time()
     weekday = kst_now.weekday()  # 0:월요일 ~ 6:일요일
 
-    # 1. 주말 발송 차단 로직
-    if weekday in [5, 6]:  # 5=토요일, 6=일요일
+    # 1. 주말 발송 차단 로직 (테스트 모드는 주말에도 실행)
+    if weekday in [5, 6] and not TEST_EMAIL:  # 5=토요일, 6=일요일
         print("오늘은 주말(토/일)이므로 뉴스 브리핑을 발송하지 않습니다. (월요일에 통합 발송 예정)")
     else:
         # 2. 월요일 통합 크롤링 로직 판단
@@ -686,8 +708,11 @@ if __name__ == "__main__":
             ai_data = generate_analysis_data(items, is_monday)
             if ai_data:
                 final_html = build_html_report(ai_data, items, is_monday)
-                send_email(final_html, is_monday)
+                # [수정 20] 발송 실패 시 GitHub에 실패(빨간 X)로 표시되도록 종료 코드 1
+                if not send_email(final_html, is_monday):
+                    exit(1)
             else:
                 print("❌ AI 분석 데이터 생성 실패")
+                exit(1)
         else:
             print("수집된 뉴스가 없습니다.")

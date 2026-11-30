@@ -4,7 +4,12 @@ on:
     # 한국 시간 06:17 = UTC 21:17 (전날)
     # 정각(00분)은 GitHub 대기열이 몰려 1~3시간 지연되므로 정각이 아닌 분으로 설정
     - cron: '17 21 * * *'
-  workflow_dispatch: # 수동 실행 버튼 (테스트용)
+  workflow_dispatch: # 수동 실행 버튼
+    inputs:
+      test_email:
+        description: '테스트 수신 주소 (입력하면 이 주소로만 [TEST] 발송 / 비우면 전체 수신자에게 실제 발송)'
+        required: false
+        default: ''
 
 permissions:
   contents: write   # 60일 비활성화 방지용 자동 커밋에 필요
@@ -18,7 +23,7 @@ jobs:
       - name: 파이썬 설정
         uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
+          python-version: '3.12'   # google-genai는 3.11 이상 필요
       - name: 라이브러리 설치
         run: |
           pip install -r requirements.txt
@@ -28,6 +33,7 @@ jobs:
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
+          TEST_EMAIL: ${{ github.event.inputs.test_email }}   # 정기 실행 시에는 항상 빈 값
         run: |
           python news_bot.py
 
