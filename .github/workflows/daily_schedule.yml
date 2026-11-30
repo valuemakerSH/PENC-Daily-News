@@ -1,17 +1,22 @@
 name: Daily News Automation
 on:
   schedule:
-    # 한국 시간 07:00 = UTC 22:00 (전날)
-    - cron: '00 22 * * *'
+    # 한국 시간 06:17 = UTC 21:17 (전날)
+    # 정각(00분)은 GitHub 대기열이 몰려 1~3시간 지연되므로 정각이 아닌 분으로 설정
+    - cron: '17 21 * * *'
   workflow_dispatch: # 수동 실행 버튼 (테스트용)
+
+permissions:
+  contents: write   # 60일 비활성화 방지용 자동 커밋에 필요
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: 코드 체크아웃
-        uses: actions/checkout@v4        # v3 → v4 (Node.js 24 지원)
+        uses: actions/checkout@v4
       - name: 파이썬 설정
-        uses: actions/setup-python@v5    # v4 → v5 (Node.js 24 지원)
+        uses: actions/setup-python@v5
         with:
           python-version: '3.9'
       - name: 라이브러리 설치
@@ -25,3 +30,20 @@ jobs:
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
         run: |
           python news_bot.py
+
+      # GitHub는 60일간 커밋이 없으면 스케줄 워크플로우를 자동 비활성화함
+      # 마지막 커밋이 45일 이상 지났을 때만 빈 커밋을 남겨 활동 기록 유지 (뉴스 발송 성공 여부와 무관하게 실행)
+      - name: 비활성화 방지 (Keepalive)
+        if: always()
+        run: |
+          last_commit=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          days=$(( (now - last_commit) / 86400 ))
+          echo "마지막 커밋 후 ${days}일 경과"
+          if [ "$days" -ge 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keepalive (스케줄 비활성화 방지)"
+            git push
+            echo "Keepalive 커밋 완료"
+          fi
