@@ -1,22 +1,34 @@
 name: Daily News Automation
 on:
   schedule:
-    # 한국 시간 06:17 = UTC 21:17 (전날)
+    # 한국 시간 06:17 = UTC 21:17 (전날) — 검토용 초안을 검토자에게만 발송
     # 정각(00분)은 GitHub 대기열이 몰려 1~3시간 지연되므로 정각이 아닌 분으로 설정
     - cron: '17 21 * * *'
   workflow_dispatch: # 수동 실행 버튼
     inputs:
-      test_email:
-        description: '테스트 수신 주소 (입력하면 이 주소로만 [TEST] 발송 / 비우면 전체 수신자에게 실제 발송)'
+      action:
+        description: '작업 선택'
+        type: choice
+        options:
+          - 초안 생성
+          - 승인 발송
+          - 승인 테스트(나에게만)
+        default: 초안 생성
+      exclude:
+        description: '승인 시 뺄 기사 번호 (예: 3, 12) — 없으면 비워두세요'
         required: false
         default: ''
 
 permissions:
-  contents: write   # 60일 비활성화 방지용 자동 커밋에 필요
+  contents: write   # 60일 비활성화 방지용 자동 커밋
+  actions: read     # 승인 시 저장된 초안 내려받기
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # 정기 실행(schedule)은 항상 초안 생성
+      MODE: ${{ inputs.action == '승인 발송' && 'approve' || (inputs.action == '승인 테스트(나에게만)' && 'approve_test' || 'draft') }}
     steps:
       - name: 코드 체크아웃
         uses: actions/checkout@v4
@@ -27,18 +39,72 @@ jobs:
       - name: 라이브러리 설치
         run: |
           pip install -r requirements.txt
+
+      - name: 오늘 날짜(한국시간)
+        id: d
+        run: echo "today=$(TZ=Asia/Seoul date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # 승인 발송: 오늘 이미 발송했으면 중단 (버튼을 두 번 눌러 임원께 중복 발송되는 것 방지)
+      - name: 중복 발송 확인
+        if: env.MODE == 'approve'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w daily_schedule.yml -s success -L 30 --json databaseId -q '.[].databaseId'); do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n "sent-${{ steps.d.outputs.today }}" -D /tmp/sentcheck >/dev/null 2>&1; then
+              echo "❌ 오늘(${{ steps.d.outputs.today }}) 이미 발송되었습니다 (실행 $id). 중복 발송을 막기 위해 중단합니다."
+              exit 1
+            fi
+          done
+          echo "오늘 발송 기록 없음 — 진행"
+
+      # 승인: 오늘 만들어진 가장 최근 초안을 내려받음 (뉴스를 다시 수집하지 않고 검토한 그대로 발송)
+      - name: 오늘 초안 내려받기
+        if: env.MODE != 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w daily_schedule.yml -s success -L 30 --json databaseId -q '.[].databaseId'); do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n "draft-${{ steps.d.outputs.today }}" -D draft >/dev/null 2>&1; then
+              echo "초안 확보 (실행 $id)"
+              break
+            fi
+          done
+          test -f draft/draft.bin || { echo "❌ 오늘 생성된 초안이 없습니다. '초안 생성'부터 실행하세요."; exit 1; }
+
       - name: 뉴스 봇 실행
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
-          TEST_EMAIL: ${{ github.event.inputs.test_email }}   # 정기 실행 시에는 항상 빈 값
+          REVIEWER_EMAIL: ${{ secrets.REVIEWER_EMAIL }}
+          EXCLUDE: ${{ inputs.exclude }}
         run: |
           python news_bot.py
 
+      # 초안 보관 (암호화된 파일, 3일 후 자동 삭제)
+      - name: 초안 저장
+        if: success() && env.MODE == 'draft'
+        uses: actions/upload-artifact@v4
+        with:
+          name: draft-${{ steps.d.outputs.today }}
+          path: draft/draft.bin
+          retention-days: 3
+          if-no-files-found: ignore
+
+      # 실제 발송 기록 보관 (중복 발송 방지용)
+      - name: 발송 기록 저장
+        if: success() && env.MODE == 'approve'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sent-${{ steps.d.outputs.today }}
+          path: draft/sent.txt
+          retention-days: 3
+          if-no-files-found: error
+
       # GitHub는 60일간 커밋이 없으면 스케줄 워크플로우를 자동 비활성화함
-      # 마지막 커밋이 45일 이상 지났을 때만 빈 커밋을 남겨 활동 기록 유지 (뉴스 발송 성공 여부와 무관하게 실행)
+      # 마지막 커밋이 45일 이상 지났을 때만 빈 커밋을 남겨 활동 기록 유지 (실행 성공 여부와 무관)
       - name: 비활성화 방지 (Keepalive)
         if: always()
         run: |

@@ -8,6 +8,8 @@ import random
 import difflib 
 import re 
 import html  # [수정 1] HTML escape를 위해 추가
+import base64
+import hashlib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta, timezone
@@ -21,8 +23,10 @@ GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 EMAIL_SENDER = os.environ.get("EMAIL_SENDER")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 EMAIL_RECEIVERS = os.environ.get("EMAIL_RECEIVERS")
-# [수정 19] 테스트 모드: 값이 있으면 EMAIL_RECEIVERS 대신 이 주소로만 [TEST] 발송
-TEST_EMAIL = (os.environ.get("TEST_EMAIL") or "").strip()
+# [수정 26] 검토·승인 발송 구조
+MODE = (os.environ.get("MODE") or "draft").strip()               # draft | approve | approve_test
+REVIEWER_EMAIL = (os.environ.get("REVIEWER_EMAIL") or "").strip()  # 초안 검토자 (GitHub Secrets)
+EXCLUDE_INPUT = os.environ.get("EXCLUDE") or ""                   # 승인 시 제외할 기사 번호
 
 # --- 설정: 키워드 및 카테고리 매핑 ---
 CATEGORY_MAP = {
@@ -54,7 +58,11 @@ EXCLUDE_KEYWORDS = [
     "카지노", "바카라", "토토", "슬롯", "홀덤", "포커", "도박", "배팅", "잭팟",
     "룰렛", "블랙잭", "성인", "만남", "출장", "마사지", "대출", "금리인하요구권",
     "코인", "비트코인", "가상화폐", "리딩방",
-    "MSN", "스토리", "숨겨진", "비하인드", "충격", "경악", "네티즌", "커뮤니티"
+    "MSN", "스토리", "숨겨진", "비하인드", "충격", "경악", "네티즌", "커뮤니티",
+    # [수정 21] 분양·견본주택 홍보 기사 제외 (구매 업무와 무관, "포스코이앤씨" 검색 시 대량 유입)
+    # "분양가"(공사비·원가 관련)는 살리기 위해 "분양" 단독이 아닌 홍보성 표현만 지정
+    "견본주택", "모델하우스", "청약", "오피스텔", "[분양]", "분양레이더",
+    "분양 개시", "분양 나선", "분양 돌입", "입주자 모집",
 ]
 
 # --- 해외 현지 로컬 뉴스 필터 설정 ---
@@ -70,6 +78,7 @@ OVERSEAS_LOCAL_SOURCES = [
     "인사이드비나", "insidevina",
     "vietstock", "vnexpress",
     "vietnam.vn",  # 제목 끝 " - Vietnam.vn" 형태로 노출됨
+    "indexbox",    # 해외 시장조사 사이트 자동번역 기사
 ]
 
 # 도메인 블랙리스트: Google News 피드의 언론사 주소(source.href)로 판별
@@ -220,11 +229,30 @@ def get_category(keyword):
             return cat
     return "기타"
 
+def clean_title(title):
+    """
+    [수정 22] 제목 정리: 일부 언론사는 매체명 대신 웹 주소를 등록해
+    "제목 - https://www.xxx.com/" 형태로 들어옴. 메일 본문 속 주소는 보안 스캐너
+    피싱 오탐 원인이 될 수 있으므로 제목에서 주소 형태의 매체 표기와 주소를 제거.
+    """
+    t = title or ''
+    t = re.sub(r'\s+-\s+(https?://\S+|www\.\S+)\s*$', '', t)  # 끝의 " - 주소" 매체 표기
+    t = re.sub(r'https?://\S+|www\.\S+', '', t)              # 그 외 주소
+    return re.sub(r'\s{2,}', ' ', t).strip()
+
+def _normalize_title(title):
+    """중복 비교용: 끝의 ' - 매체명' 제거 후 기호·공백 제거"""
+    t = re.sub(r'\s+-\s+[^-]+$', '', title)
+    return re.sub(r'[^\w가-힣]', '', t)
+
 def is_duplicate_topic(new_title, existing_items):
+    # [수정 23] 매체명을 떼고 비교, 임계값 0.7 → 0.5
+    # 실측(11/30 메일): 0.7은 같은 주제 7건이 거의 걸러지지 않았고, 매체명 제거 후 0.5에서
+    # 중복 약 10건 제거·다른 주제 간 최대 유사도 0.44로 오병합 없음
+    new_norm = _normalize_title(new_title)
     for item in existing_items:
-        similarity = difflib.SequenceMatcher(None, new_title, item['title']).ratio()
-        # [수정 3] 임계값 0.5 → 0.7: 0.5는 너무 낮아 서로 다른 기사도 중복 처리될 수 있음
-        if similarity > 0.7: 
+        similarity = difflib.SequenceMatcher(None, new_norm, _normalize_title(item['title'])).ratio()
+        if similarity > 0.5:
             return True
     return False
 
@@ -263,7 +291,7 @@ def fetch_news(time_window_days=1, time_window_hours=24):
 
                     news_items.append({
                         "id": len(news_items),
-                        "title": entry.title,
+                        "title": clean_title(entry.title),
                         "link": entry.link,
                         "keyword": keyword,
                         "category": get_category(keyword),
@@ -313,8 +341,16 @@ def generate_analysis_data(news_items, is_monday=False):
 
         [임무]
         1. 전체적인 **시장 날씨 요약** (1~2문장).
-        2. 위 목록에서 구매 업무에 가장 중요한 **핵심 기사 3~5개**를 선정하여 심층 분석(Deep Dive).
-        
+        2. 위 목록에서 구매 업무에 가장 중요한 **핵심 기사 4~5개**를 선정하여 심층 분석(Deep Dive).
+
+        [핵심 기사 선정 우선순위] (위에서부터 우선)
+        ① 포스코이앤씨가 직접 당사자인 경영·사업·리스크 이슈 (단, 분양·홍보성 기사는 제외)
+        ② 하도급·원하청 관계, 노조법·중대재해처벌법 등 구매·계약 실무에 직접 영향을 주는 법·제도·판결
+        ③ 원자재·유가·환율·운임 등 조달 원가에 직접 영향을 주는 시황
+        ④ 공급망 차질(파업, 운송, 인력난)
+        - 타 기관·타 기업의 수상·표창·행사 기사는 위 기사들보다 우선 선정하지 마세요.
+        - 같은 사건을 다룬 기사는 1개만 선정하세요.
+
         [🚨 중요: 과거 기사 필터링 (Sanity Check)]
         - 제목과 문맥을 분석하여, 오늘({today_formatted}) 기준으로 시의성이 떨어지거나 이미 종료된 과거 사건(예: 2023년 행사, 작년 실적 등)은 절대 선정하지 마세요.
         - **weather_summary 작성 시 (ID:숫자) 같은 참조 번호를 절대 포함하지 마세요.**
@@ -350,13 +386,31 @@ def generate_analysis_data(news_items, is_monday=False):
         response_mime_type="application/json",
     )
 
+    def call_model(model_name):
+        """
+        [수정 24] 일시적 혼잡(503 등)은 30초 뒤 한 번 더 시도 후 실패 시 다음 모델로.
+        (11/30 테스트에서 1순위 모델이 일시 혼잡으로 바로 경량 모델로 넘어가 분석 품질 저하)
+        """
+        for attempt in (1, 2):
+            try:
+                return client.models.generate_content(
+                    model=model_name, contents=prompt, config=gen_config
+                )
+            except Exception as e:
+                msg = str(e).upper()
+                transient = any(k in msg for k in ("503", "UNAVAILABLE", "OVERLOADED", "500", "INTERNAL"))
+                if attempt == 1 and transient:
+                    print(f"  ⏳ {model_name} 일시 혼잡, 30초 후 재시도...")
+                    time.sleep(30)
+                    continue
+                raise
+
+    valid_ids = {item['id'] for item in news_items}
     last_error = None
     for model_name in MODEL_FALLBACK:
         try:
             print(f"  ▶ 모델 시도: {model_name}")
-            response = client.models.generate_content(
-                model=model_name, contents=prompt, config=gen_config
-            )
+            response = call_model(model_name)
 
             text = response.text or ""
             start_idx = text.find('{')
@@ -380,6 +434,8 @@ def generate_analysis_data(news_items, is_monday=False):
                     try:
                         card['id'] = int(card.get('id'))
                     except (TypeError, ValueError):
+                        continue
+                    if card['id'] not in valid_ids:  # 존재하지 않는 기사 번호는 제외
                         continue
                     if card.get('risk_level') not in ('Critical', 'Warning', 'Info'):
                         card['risk_level'] = 'Info'
@@ -440,21 +496,76 @@ def build_exec_summary(ai_data, news_items):
         {rows_html}
     </div>"""
 
-def build_html_report(ai_data, news_items, is_monday=False):
+def _group_by_category(news_items):
+    grouped = {cat: [] for cat in CATEGORY_MAP.keys()}
+    grouped["기타"] = []
+    for item in news_items:
+        grouped.get(item['category'], grouped["기타"]).append(item)
+    return grouped
+
+def compute_display_numbers(ai_data, news_items):
+    """
+    [수정 25] 검토용 번호: 보고서에 보이는 순서대로 #1, #2 … 부여
+    (카테고리 순서 → 카테고리 안에서 카드 먼저, 그 다음 단신)
+    """
+    selected_ids = {c['id'] for c in ai_data.get('selected_cards', [])}
+    numbers, n = {}, 0
+    for items in _group_by_category(news_items).values():
+        ordered = [i for i in items if i['id'] in selected_ids] + [i for i in items if i['id'] not in selected_ids]
+        for i in ordered:
+            n += 1
+            numbers[i['id']] = n
+    return numbers
+
+# [수정 25] 검토 시 반드시 다시 볼 기사: 인사·거취 관련 (과거 사장 사의 기사 재유입 사고 재발 방지)
+PERSONNEL_KEYWORDS = ["사의", "사퇴", "사임", "퇴임", "취임", "선임", "경질", "해임", "내정", "별세", "부고", "임원 인사", "인사 단행"]
+
+def detect_flags(news_items, now_year):
+    """검토 경고 표시 대상: 제목에 올해 이전 연도가 있거나 인사·거취 관련 기사"""
+    flags = {}
+    for item in news_items:
+        reasons = []
+        years = [int(y) for y in re.findall(r'(20\d{2})년', item['title'])]
+        if any(y < now_year for y in years):
+            reasons.append("과거 연도 언급")
+        if any(k in item['title'] for k in PERSONNEL_KEYWORDS):
+            reasons.append("인사·거취 기사 — 과거 기사 재유입 여부 확인")
+        if reasons:
+            flags[item['id']] = " / ".join(reasons)
+    return flags
+
+def build_html_report(ai_data, news_items, is_monday=False, review=None):
+    """
+    review가 있으면 검토용 초안: 기사마다 #번호와 ⚠️경고 표시, 상단에 승인 방법 안내
+    review = {"numbers": {id: 번호}, "flags": {id: 사유}, "approve_url": 주소}
+    """
     kst_now = get_korea_time()
     today_str = kst_now.strftime("%Y년 %m월 %d일")
 
     selected_map = {item['id']: item for item in ai_data['selected_cards']}
-    
-    grouped_news = {cat: [] for cat in CATEGORY_MAP.keys()}
-    grouped_news["기타"] = []
-    
-    for item in news_items:
-        cat = item['category']
-        if cat in grouped_news:
-            grouped_news[cat].append(item)
-        else:
-            grouped_news["기타"].append(item)
+    grouped_news = _group_by_category(news_items)
+
+    def review_tag(item_id):
+        if not review:
+            return ''
+        no = review['numbers'].get(item_id, '?')
+        tag = f'<span style="display:inline-block;background:#111827;color:#fff;font-size:12px;font-weight:700;padding:1px 7px;border-radius:4px;margin-right:6px;">#{no}</span>'
+        reason = review['flags'].get(item_id)
+        if reason:
+            tag += f'<span style="display:inline-block;background:#fde68a;color:#92400e;font-size:12px;font-weight:700;padding:1px 7px;border-radius:4px;margin-right:6px;">⚠️ {html.escape(reason)}</span>'
+        return tag
+
+    review_banner = ''
+    if review:
+        flagged = len(review['flags'])
+        review_banner = f"""
+                <div style="background:#fff7ed;border:2px solid #fb923c;border-radius:12px;padding:20px 25px;margin-bottom:40px;color:#7c2d12;font-size:15px;line-height:1.7;">
+                    <div style="font-size:18px;font-weight:800;margin-bottom:6px;">📝 검토용 초안 — 아직 구매계약실에 발송되지 않았습니다</div>
+                    ⚠️ 표시 기사 <b>{flagged}건</b>은 과거 기사 재유입 여부를 꼭 확인해 주세요.<br>
+                    <b>발송 방법:</b> GitHub Actions에서 <b>Run workflow</b> → 작업 <b>'승인 발송'</b> 선택 → 뺄 기사 번호 입력(예: 3, 12 / 없으면 비움) → 실행<br>
+                    <a href="{html.escape(review['approve_url'])}" style="color:#c2410c;font-weight:700;">▶ 승인 발송 화면 열기</a>
+                    &nbsp;|&nbsp; 승인하지 않으면 오늘은 발송되지 않습니다.
+                </div>"""
 
     html_head = f"""
     <!DOCTYPE html>
@@ -525,6 +636,7 @@ def build_html_report(ai_data, news_items, is_monday=False):
                 <div style="margin-top:10px; opacity:0.9;">POSCO E&C 구매계약실 | {today_str}</div>
             </div>
             <div class="content">
+                {review_banner}
                 <div class="weather-box">
                     <h2 class="weather-title">🌤️ Market Weather Summary</h2>
                     <div style="font-size: 17px;">{html.escape(ai_data.get('weather_summary', '시장 분석 데이터 없음'))}</div>
@@ -562,7 +674,7 @@ def build_html_report(ai_data, news_items, is_monday=False):
 
                 cat_html += f"""
                 <div class="card">
-                    <div class="card-title">{safe_title}</div>
+                    <div class="card-title">{review_tag(item['id'])}{safe_title}</div>
                     <div class="card-body">{safe_summary}</div>
                     
                     <table class="insight-table" style="background-color: {bg_color};">
@@ -591,7 +703,7 @@ def build_html_report(ai_data, news_items, is_monday=False):
                 safe_h_link = html.escape(h_item['link'])
                 cat_html += f"""
                 <li class="headline-item">
-                    <a href="{safe_h_link}" class="headline-link" target="_blank" rel="noopener noreferrer">{safe_h_title}</a>
+                    {review_tag(h_item['id'])}<a href="{safe_h_link}" class="headline-link" target="_blank" rel="noopener noreferrer">{safe_h_title}</a>
                 </li>
                 """
             cat_html += "</ul></div>"
@@ -627,9 +739,9 @@ def build_html_report(ai_data, news_items, is_monday=False):
     """
     return html_head + final_html
 
-def send_email(html_body, is_monday=False):
+def send_email(html_body, receivers, subject_prefix=""):
     """발송 성공 시 True, 실패 시 False"""
-    if not html_body: return False
+    if not html_body or not receivers: return False
 
     kst_now = get_korea_time()
     today_str = kst_now.strftime("%Y년 %m월 %d일")
@@ -637,8 +749,7 @@ def send_email(html_body, is_monday=False):
     msg = MIMEMultipart()
     msg['From'] = EMAIL_SENDER
     msg['To'] = f"구매계약실 여러분 <{EMAIL_SENDER}>"
-    subject = f"[Daily] {today_str} 구매계약실 시장 동향 보고"
-    msg['Subject'] = f"[TEST] {subject}" if TEST_EMAIL else subject
+    msg['Subject'] = f"{subject_prefix}[Daily] {today_str} 구매계약실 시장 동향 보고"
     msg.attach(MIMEText(html_body, 'html'))
 
     try:
@@ -646,27 +757,19 @@ def send_email(html_body, is_monday=False):
         server.starttls()
         server.login(EMAIL_SENDER, EMAIL_PASSWORD)
 
-        if TEST_EMAIL:
-            # [수정 19] 테스트 모드: 지정 주소 1곳으로만 발송 (실제 수신자 명단 사용 안 함)
-            receivers = [TEST_EMAIL]
-            print(f"🧪 테스트 모드: {TEST_EMAIL} 로만 발송합니다.")
-        else:
-            # [수정 4] 빈 문자열 수신자 필터링: 환경변수 끝 쉼표 등으로 인한 SMTP 오류 방지
-            receivers = [r.strip() for r in EMAIL_RECEIVERS.split(',') if r.strip()]
-        
         batch_size = 15
         total_sent = 0
-        
+
         for i in range(0, len(receivers), batch_size):
             batch = receivers[i:i + batch_size]
             server.sendmail(EMAIL_SENDER, batch, msg.as_string())
             total_sent += len(batch)
             print(f"📧 Batch {i//batch_size + 1} 발송 완료 ({len(batch)}명).")
-            
+
             if i + batch_size < len(receivers):
                 print("⏳ 보안 쿨타임 60초 대기 중...")
-                time.sleep(60) 
-            
+                time.sleep(60)
+
         server.quit()
         print(f"✅ 총 {total_sent}명에게 발송 완료.")
         return True
@@ -675,44 +778,150 @@ def send_email(html_body, is_monday=False):
         print(f"❌ 발송 실패: {e}")
         return False
 
+# ─────────────────────────────────────────────────────────────
+# [수정 26] 검토 후 승인 발송 구조
+#  - draft       : (매일 06:17 정기 실행) 보고서를 만들어 검토자에게만 [검토요청] 발송, 초안을 암호화 저장
+#  - approve     : 검토자가 승인하면 저장된 '같은' 초안에서 제외 번호만 빼고 전체 수신자에게 발송
+#  - approve_test: approve와 동일하되 검토자에게만 [승인테스트] 발송 (실제 발송 기록 남기지 않음)
+#  승인하지 않은 날은 발송하지 않음. 저장소가 공개이므로 초안은 암호화하여 GitHub 임시 저장소(3일)에 보관
+# ─────────────────────────────────────────────────────────────
+DRAFT_PATH = os.path.join("draft", "draft.bin")
+SENT_MARK_PATH = os.path.join("draft", "sent.txt")
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    seed = f"{GOOGLE_API_KEY}|{EMAIL_PASSWORD}|penc-daily-draft".encode()
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(seed).digest()))
+
+def save_draft(payload):
+    os.makedirs(os.path.dirname(DRAFT_PATH), exist_ok=True)
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    with open(DRAFT_PATH, "wb") as f:
+        f.write(_fernet().encrypt(data))
+
+def load_draft():
+    if not os.path.exists(DRAFT_PATH):
+        return None
+    with open(DRAFT_PATH, "rb") as f:
+        return json.loads(_fernet().decrypt(f.read()).decode("utf-8"))
+
+def parse_receivers(text):
+    # [수정 4] 빈 문자열 수신자 필터링: 환경변수 끝 쉼표 등으로 인한 SMTP 오류 방지
+    return [r.strip() for r in (text or '').split(',') if r.strip()]
+
+def run_draft():
+    kst_now = get_korea_time()
+    weekday = kst_now.weekday()  # 0:월요일 ~ 6:일요일
+
+    # 주말 정기 실행은 건너뜀 (월요일에 주말분 통합). 수동 초안 생성은 주말에도 가능
+    if weekday in [5, 6] and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        print("오늘은 주말(토/일)이므로 뉴스 브리핑을 생성하지 않습니다. (월요일에 통합 예정)")
+        return
+
+    # 월요일이면 3일(72시간), 그 외 1일(24시간)
+    is_monday = (weekday == 0)
+    time_window_days = 3 if is_monday else 1
+    time_window_hours = 72 if is_monday else 24
+
+    items = fetch_news(time_window_days, time_window_hours)
+    if not items:
+        print("수집된 뉴스가 없습니다.")
+        return
+
+    ai_data = generate_analysis_data(items, is_monday)
+    if not ai_data:
+        print("❌ AI 분석 데이터 생성 실패")
+        exit(1)
+
+    numbers = compute_display_numbers(ai_data, items)
+    flags = detect_flags(items, kst_now.year)
+    repo = os.environ.get("GITHUB_REPOSITORY", "valuemakerSH/PENC-Daily-News")
+    review = {
+        "numbers": numbers,
+        "flags": flags,
+        "approve_url": f"https://github.com/{repo}/actions/workflows/daily_schedule.yml",
+    }
+
+    save_draft({
+        "date": kst_now.strftime("%Y%m%d"),
+        "is_monday": is_monday,
+        "ai_data": ai_data,
+        "items": items,
+        "numbers": {str(k): v for k, v in numbers.items()},
+    })
+    print(f"💾 초안 저장 완료 (기사 {len(items)}건, 카드 {len(ai_data['selected_cards'])}개, 경고 {len(flags)}건)")
+
+    draft_html = build_html_report(ai_data, items, is_monday, review=review)
+    if not send_email(draft_html, [REVIEWER_EMAIL], subject_prefix="[검토요청] "):
+        exit(1)
+
+def run_approve(test=False):
+    payload = load_draft()
+    if not payload:
+        print("❌ 초안을 찾을 수 없습니다. '초안 생성'부터 실행하세요.")
+        exit(1)
+
+    today_key = get_korea_time().strftime("%Y%m%d")
+    if payload.get("date") != today_key:
+        print(f"❌ 오늘({today_key}) 초안이 아닙니다(초안 날짜 {payload.get('date')}). 발송을 중단합니다.")
+        exit(1)
+
+    items = payload["items"]
+    ai_data = payload["ai_data"]
+    no_to_id = {v: int(k) for k, v in payload["numbers"].items()}
+
+    # 제외 번호 확인: 없는 번호가 섞여 있으면 오타일 수 있으므로 발송하지 않음
+    exclude_nos = [int(n) for n in re.findall(r'\d+', EXCLUDE_INPUT)]
+    unknown = [n for n in exclude_nos if n not in no_to_id]
+    if unknown:
+        print(f"❌ 초안에 없는 번호가 있습니다: {unknown} (초안 번호 범위 1~{len(no_to_id)}). 발송을 중단합니다.")
+        exit(1)
+
+    exclude_ids = {no_to_id[n] for n in exclude_nos}
+    for item in items:
+        if item['id'] in exclude_ids:
+            print(f"  🗑️ 제외 #{payload['numbers'][str(item['id'])]}: {item['title']}")
+    items = [i for i in items if i['id'] not in exclude_ids]
+    ai_data["selected_cards"] = [c for c in ai_data.get("selected_cards", []) if c['id'] not in exclude_ids]
+    print(f"✅ 제외 {len(exclude_ids)}건 반영 → 기사 {len(items)}건, 카드 {len(ai_data['selected_cards'])}개")
+
+    final_html = build_html_report(ai_data, items, payload.get("is_monday", False))
+
+    if test:
+        print(f"🧪 승인 테스트: 검토자에게만 발송합니다.")
+        if not send_email(final_html, [REVIEWER_EMAIL], subject_prefix="[승인테스트] "):
+            exit(1)
+        return
+
+    if not send_email(final_html, parse_receivers(EMAIL_RECEIVERS)):
+        exit(1)
+    # 같은 날 중복 발송 방지 표시 (워크플로우가 보관)
+    with open(SENT_MARK_PATH, "w", encoding="utf-8") as f:
+        f.write(today_key)
+
 if __name__ == "__main__":
-    # [수정 1] 4개 환경변수 사전 검증: 하나라도 누락 시 명확한 오류 메시지 후 종료
+    # 실행 모드별 필수 환경변수 사전 검증: 하나라도 누락 시 명확한 오류 메시지 후 종료
     required_env = {
         "GOOGLE_API_KEY": GOOGLE_API_KEY,
         "EMAIL_SENDER": EMAIL_SENDER,
         "EMAIL_PASSWORD": EMAIL_PASSWORD,
-        "EMAIL_RECEIVERS": EMAIL_RECEIVERS
     }
+    if MODE in ("draft", "approve_test"):
+        required_env["REVIEWER_EMAIL"] = REVIEWER_EMAIL
+    if MODE == "approve":
+        required_env["EMAIL_RECEIVERS"] = EMAIL_RECEIVERS
     missing_vars = [key for key, val in required_env.items() if not val]
     if missing_vars:
         print(f"❌ 필수 환경변수가 설정되지 않았습니다: {', '.join(missing_vars)}")
         exit(1)
 
-    kst_now = get_korea_time()
-    weekday = kst_now.weekday()  # 0:월요일 ~ 6:일요일
-
-    # 1. 주말 발송 차단 로직 (테스트 모드는 주말에도 실행)
-    if weekday in [5, 6] and not TEST_EMAIL:  # 5=토요일, 6=일요일
-        print("오늘은 주말(토/일)이므로 뉴스 브리핑을 발송하지 않습니다. (월요일에 통합 발송 예정)")
+    print(f"▶ 실행 모드: {MODE}")
+    if MODE == "draft":
+        run_draft()
+    elif MODE == "approve":
+        run_approve(test=False)
+    elif MODE == "approve_test":
+        run_approve(test=True)
     else:
-        # 2. 월요일 통합 크롤링 로직 판단
-        is_monday = (weekday == 0)
-        
-        # 월요일이면 3일(72시간), 그 외 평일이면 1일(24시간)
-        time_window_days = 3 if is_monday else 1
-        time_window_hours = 72 if is_monday else 24
-        
-        items = fetch_news(time_window_days, time_window_hours)
-        
-        if items:
-            ai_data = generate_analysis_data(items, is_monday)
-            if ai_data:
-                final_html = build_html_report(ai_data, items, is_monday)
-                # [수정 20] 발송 실패 시 GitHub에 실패(빨간 X)로 표시되도록 종료 코드 1
-                if not send_email(final_html, is_monday):
-                    exit(1)
-            else:
-                print("❌ AI 분석 데이터 생성 실패")
-                exit(1)
-        else:
-            print("수집된 뉴스가 없습니다.")
+        print(f"❌ 알 수 없는 실행 모드: {MODE}")
+        exit(1)
