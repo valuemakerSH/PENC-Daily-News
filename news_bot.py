@@ -851,6 +851,16 @@ def run_draft():
     })
     print(f"💾 초안 저장 완료 (기사 {len(items)}건, 카드 {len(ai_data['selected_cards'])}개, 경고 {len(flags)}건)")
 
+    # [수정 27] Claude 사전 검토용 번호별 기사 목록 (공개된 기사 제목·날짜만, AI 분석 내용은 기록하지 않음)
+    selected_ids = {c['id'] for c in ai_data['selected_cards']}
+    by_number = sorted(items, key=lambda i: numbers.get(i['id'], 0))
+    print("===REVIEW_LIST_START===")
+    for item in by_number:
+        kind = "카드" if item['id'] in selected_ids else "단신"
+        flag = f" | ⚠️{flags[item['id']]}" if item['id'] in flags else ""
+        print(f"[REVIEW] #{numbers.get(item['id'])} | {kind} | {item.get('date', '')} | {item['title']}{flag}")
+    print("===REVIEW_LIST_END===")
+
     draft_html = build_html_report(ai_data, items, is_monday, review=review)
     if not send_email(draft_html, [REVIEWER_EMAIL], subject_prefix="[검토요청] "):
         exit(1)
