@@ -4,6 +4,10 @@ on:
     # 한국 시간 06:17 = UTC 21:17 (전날) — 검토용 초안을 검토자에게만 발송
     # 정각(00분)은 GitHub 대기열이 몰려 1~3시간 지연되므로 정각이 아닌 분으로 설정
     - cron: '17 21 * * *'
+    # 예비 실행 (GitHub가 혼잡 시 예약 실행을 건너뛰는 경우 대비) — 07:07, 07:47 KST
+    # 오늘 초안이 이미 만들어졌으면 아무것도 하지 않고 종료
+    - cron: '7 22 * * *'
+    - cron: '47 22 * * *'
   workflow_dispatch: # 수동 실행 버튼
     inputs:
       action:
@@ -22,6 +26,11 @@ on:
 permissions:
   contents: write   # 60일 비활성화 방지용 자동 커밋
   actions: read     # 승인 시 저장된 초안 내려받기
+
+# 예약 실행끼리는 동시에 돌지 않고 차례로 실행 (지연된 본 실행과 예비 실행이 겹쳐 초안이 두 번 가는 것 방지)
+concurrency:
+  group: daily-news-${{ github.event_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -43,6 +52,20 @@ jobs:
       - name: 오늘 날짜(한국시간)
         id: d
         run: echo "today=$(TZ=Asia/Seoul date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # 예약 실행: 오늘 초안이 이미 있으면 건너뜀 (예비 실행이 검토요청 메일을 중복 발송하지 않도록)
+      - name: 오늘 초안 존재 확인
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=draft-${{ steps.d.outputs.today }}" --jq '[.artifacts[] | select(.expired == false)] | length')
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "오늘 초안이 이미 있습니다 — 이번 예비 실행은 건너뜁니다."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          else
+            echo "오늘 초안 없음 — 초안을 생성합니다."
+          fi
 
       # 승인 발송: 오늘 이미 발송했으면 중단 (버튼을 두 번 눌러 임원께 중복 발송되는 것 방지)
       - name: 중복 발송 확인
@@ -73,6 +96,7 @@ jobs:
           test -f draft/draft.bin || { echo "❌ 오늘 생성된 초안이 없습니다. '초안 생성'부터 실행하세요."; exit 1; }
 
       - name: 뉴스 봇 실행
+        if: env.SKIP != '1'
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
